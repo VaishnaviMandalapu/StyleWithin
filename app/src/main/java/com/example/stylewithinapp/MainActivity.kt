@@ -42,6 +42,8 @@ import android.os.Environment
 import android.provider.MediaStore
 import androidx.compose.runtime.LaunchedEffect
 
+import android.graphics.BitmapFactory
+
 
 private val Cream = Color(0xFFFAF6F3)
 private val Plum = Color(0xFF704B68)
@@ -88,6 +90,7 @@ fun StyleWithinApp() {
     var selectedCategory by rememberSaveable { mutableStateOf("") }
     var showAddClothing by rememberSaveable { mutableStateOf(false) }
     var showRecommendations by rememberSaveable { mutableStateOf(false) }
+    var showWeather by rememberSaveable { mutableStateOf(false) }
 
     var fullName by rememberSaveable { mutableStateOf("") }
     var email by rememberSaveable { mutableStateOf("") }
@@ -139,7 +142,10 @@ fun StyleWithinApp() {
 
     if (isLoggedIn) {
 
-        if (showRecommendations) {
+        if (showWeather) {
+            WeatherScreen(items = clothingItems, onBack = { showWeather = false })
+
+        } else if (showRecommendations) {
             OutfitRecommendationScreen(
                 items = clothingItems,
                 onBack = {
@@ -205,6 +211,7 @@ fun StyleWithinApp() {
             WardrobeScreen(onOpenRecommendations = {
                 showRecommendations = true
             },
+                onOpenWeather = { showWeather = true },
                 onCategorySelected = {
                     selectedCategory = it
                 },
@@ -504,7 +511,8 @@ fun WelcomeScreen(
 fun WardrobeScreen(
     onCategorySelected: (String) -> Unit,
     onLogout: () -> Unit,
-    onOpenRecommendations: () -> Unit
+    onOpenRecommendations: () -> Unit,
+    onOpenWeather: () -> Unit
 ) {
     val categories = listOf(
         "Tops",
@@ -558,29 +566,47 @@ fun WardrobeScreen(
                 Text("✨ Style Me – Get Outfit Ideas")
             }
 
+            Button(
+                onClick = onOpenWeather,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF8B9B7A))
+            ) {
+                Text("☁ Weather Stylist")
+            }
+
             Spacer(modifier = Modifier.height(16.dp))
             Spacer(modifier = Modifier.height(24.dp))
 
-            categories.forEach { category ->
-                Surface(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 6.dp)
-                        .clickable {
-                            onCategorySelected(category)
-                        },
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color.White,
-                    shadowElevation = 2.dp
-                ) {
-                    Text(
-                        category,
-                        modifier = Modifier.padding(20.dp),
-                        fontSize = 18.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = Plum
-                    )
+            categories.chunked(2).forEach { rowCategories ->
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    rowCategories.forEach { category ->
+                        val image = when (category) {
+                            "Tops" -> R.drawable.white_shirt
+                            "Bottoms" -> R.drawable.black_sportswear
+                            "Dresses" -> R.drawable.white_shirt
+                            "Shoes" -> R.drawable.black_shoes
+                            "Bags" -> R.drawable.red_jacket
+                            "Jewellery" -> R.drawable.white_shirt
+                            "Outerwear" -> R.drawable.red_jacket
+                            else -> R.drawable.white_shirt
+                        }
+                        Surface(
+                            modifier = Modifier.weight(1f).clickable { onCategorySelected(category) },
+                            shape = RoundedCornerShape(16.dp), color = Color.White, shadowElevation = 2.dp
+                        ) {
+                            Column {
+                                Image(
+                                    painter = painterResource(image), contentDescription = category,
+                                    modifier = Modifier.fillMaxWidth().height(132.dp), contentScale = ContentScale.Crop
+                                )
+                                Text(category, modifier = Modifier.padding(horizontal = 12.dp, vertical = 14.dp),
+                                    fontSize = 16.sp, fontWeight = FontWeight.SemiBold, color = Plum)
+                            }
+                        }
+                    }
+                    if (rowCategories.size == 1) Spacer(modifier = Modifier.weight(1f))
                 }
+                Spacer(modifier = Modifier.height(10.dp))
             }
         }
     }
@@ -1105,22 +1131,38 @@ fun SampleClothingImages(category: String) {
         }
     }
 }
+
 fun addSamplePhotos(context: android.content.Context) {
+
     val photos = listOf(
         R.drawable.white_shirt to "white_shirt.jpg",
         R.drawable.red_jacket to "red_jacket.jpg",
-        R.drawable.blue_gymcloth to "blue_gymcloth.jpg"
+        R.drawable.black_sportswear to "black_sportswear.jpg",
+        R.drawable.black_shoes to "black_shoes.jpg",
+        R.drawable.blue_shoes to "blue_shoes.jpg",
+        R.drawable.grey_shoes to "grey_shoes.jpg",
+        R.drawable.white_shoes to "white_shoes.jpg",
+        R.drawable.red_sportswear to "red_sportswear.jpg"
     )
 
     val prefs = context.getSharedPreferences("StyleWithin", 0)
-    if (prefs.getBoolean("photosAdded", false)) return
+
+    // New key ensures the corrected export runs again.
+    if (prefs.getBoolean("photosAdded_v2", false)) return
 
     var success = true
 
-    photos.forEach { (image, name) ->
+    photos.forEach { (resourceId, fileName) ->
+        var imageUri: Uri? = null
+
         try {
+            val bitmap = BitmapFactory.decodeResource(
+                context.resources,
+                resourceId
+            ) ?: throw Exception("Image could not be decoded")
+
             val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, name)
+                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
                 put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
                 put(
                     MediaStore.Images.Media.RELATIVE_PATH,
@@ -1128,26 +1170,32 @@ fun addSamplePhotos(context: android.content.Context) {
                 )
             }
 
-            val uri = context.contentResolver.insert(
+            imageUri = context.contentResolver.insert(
                 MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
                 values
             ) ?: throw Exception("Could not create image")
 
-            context.contentResolver.openOutputStream(uri)?.use { output ->
-                context.resources.openRawResource(image).use { input ->
-                    input.copyTo(output)
-                }
+            context.contentResolver.openOutputStream(imageUri!!)?.use { output ->
+                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, output)
             } ?: throw Exception("Could not save image")
 
+            bitmap.recycle()
+
         } catch (e: Exception) {
+            imageUri?.let {
+                context.contentResolver.delete(it, null, null)
+            }
             success = false
         }
     }
 
     if (success) {
-        prefs.edit().putBoolean("photosAdded", true).apply()
+        prefs.edit()
+            .putBoolean("photosAdded_v2", true)
+            .apply()
     }
 }
+
 
 
 @Composable
