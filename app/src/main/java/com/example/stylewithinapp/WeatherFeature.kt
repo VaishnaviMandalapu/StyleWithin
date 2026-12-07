@@ -28,8 +28,32 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import org.json.JSONObject
 import java.net.URL
+import java.net.HttpURLConnection
 import java.net.URLEncoder
 import kotlin.coroutines.resume
+
+private fun readJsonFromHttps(url: String): JSONObject {
+    require(url.startsWith("https://", ignoreCase = true)) {
+        "Only secure HTTPS weather requests are allowed."
+    }
+    val connection = (URL(url).openConnection() as HttpURLConnection).apply {
+        requestMethod = "GET"
+        connectTimeout = 10_000
+        readTimeout = 10_000
+        setRequestProperty("Accept", "application/json")
+    }
+    return try {
+        val status = connection.responseCode
+        if (status !in 200..299) {
+            throw IllegalStateException("Weather service returned HTTP $status. Please try again.")
+        }
+        connection.inputStream.bufferedReader().use { reader ->
+            JSONObject(reader.readText())
+        }
+    } finally {
+        connection.disconnect()
+    }
+}
 
 private data class WeatherInfo(
     val city: String,
@@ -43,11 +67,9 @@ private suspend fun loadWeather(city: String): WeatherInfo =
 
         val encodedCity = URLEncoder.encode(city.trim(), "UTF-8")
 
-        val geo = JSONObject(
-            URL(
-                "https://geocoding-api.open-meteo.com/v1/search" +
-                        "?name=$encodedCity&count=1&language=en&format=json"
-            ).readText()
+        val geo = readJsonFromHttps(
+            "https://geocoding-api.open-meteo.com/v1/search" +
+                    "?name=$encodedCity&count=1&language=en&format=json"
         )
 
         val result = geo.optJSONArray("results")
@@ -78,7 +100,7 @@ private suspend fun loadWeatherCoordinates(
                 "&current=temperature_2m,weather_code,rain" +
                 "&temperature_unit=celsius"
 
-    val weatherJson = JSONObject(URL(weatherUrl).readText())
+    val weatherJson = readJsonFromHttps(weatherUrl)
     val current = weatherJson.getJSONObject("current")
 
     WeatherInfo(
@@ -104,15 +126,9 @@ private fun weatherDescription(code: Int): String =
     }
 
 private fun getLocationPermission(context: Context): Boolean {
-    val fine = context.checkSelfPermission(
-        Manifest.permission.ACCESS_FINE_LOCATION
-    ) == PackageManager.PERMISSION_GRANTED
-
-    val coarse = context.checkSelfPermission(
+    return context.checkSelfPermission(
         Manifest.permission.ACCESS_COARSE_LOCATION
     ) == PackageManager.PERMISSION_GRANTED
-
-    return fine || coarse
 }
 
 private suspend fun getCurrentLocation(context: Context): Location =
@@ -125,10 +141,8 @@ private suspend fun getCurrentLocation(context: Context): Location =
             error("Location permission was not granted.")
         }
 
-        val providers = listOf(
-            LocationManager.NETWORK_PROVIDER,
-            LocationManager.GPS_PROVIDER
-        )
+        // Approximate location is sufficient for city-level weather advice.
+        val providers = listOf(LocationManager.NETWORK_PROVIDER)
 
         // Use a recent location immediately if Android already has one.
         for (provider in providers) {
@@ -137,7 +151,9 @@ private suspend fun getCurrentLocation(context: Context): Location =
                     val lastLocation =
                         locationManager.getLastKnownLocation(provider)
 
-                    if (lastLocation != null) {
+                    if (lastLocation != null &&
+                        System.currentTimeMillis() - lastLocation.time <= 30 * 60 * 1000L
+                    ) {
                         return@withTimeout lastLocation
                     }
                 }
@@ -221,28 +237,6 @@ private suspend fun getCurrentLocation(context: Context): Location =
         }
     }
 
-private suspend fun getCityFromCoordinates(
-    latitude: Double,
-    longitude: Double
-): String = withContext(Dispatchers.IO) {
-
-    try {
-        val url =
-            "https://geocoding-api.open-meteo.com/v1/reverse" +
-                    "?latitude=$latitude&longitude=$longitude&language=en&format=json"
-
-        val json = JSONObject(URL(url).readText())
-
-        json.optJSONArray("results")
-            ?.optJSONObject(0)
-            ?.optString("name")
-            ?: "Current Location"
-
-    } catch (_: Exception) {
-        "Current Location"
-    }
-}
-
 private fun occasionMatches(
     item: ClothingItem,
     occasion: String
@@ -304,9 +298,7 @@ private fun occasionMatches(
 
 private fun weatherMatches(
     item: ClothingItem,
-    temperature: Double,
-    weatherCode: Int,
-    rain: Double
+    temperature: Double
 ): Boolean {
 
     val name = item.name.lowercase()
@@ -325,12 +317,6 @@ private fun weatherMatches(
                 name.contains("hoodie") ||
                 category.contains("outer")
 
-    val isRainy =
-        rain > 0 ||
-                weatherCode in 51..67 ||
-                weatherCode in 80..82 ||
-                weatherCode in 95..99
-
     return when {
 
         temperature <= 8 ->
@@ -345,17 +331,19 @@ private fun weatherMatches(
                     category.contains("shoe")
 
         temperature > 23 ->
-            !isOuterwear ||
+            !isOuterwear && (
                     category.contains("top") ||
-                    category.contains("bottom") ||
-                    category.contains("dress")
+                            category.contains("bottom") ||
+                            category.contains("shoe") ||
+                            category.contains("dress")
+                    )
 
         else ->
             category.contains("top") ||
                     category.contains("bottom") ||
                     category.contains("shoe") ||
                     category.contains("dress")
-    } && (!isRainy || category.contains("shoe") || isOuterwear || !name.contains("white"))
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -430,11 +418,7 @@ fun WeatherScreen(
             try {
                 val location = getCurrentLocation(context)
 
-                val cityName = getCityFromCoordinates(
-                    location.latitude,
-                    location.longitude
-                )
-
+                val cityName = "Current Location"
                 city = cityName
 
                 weather = loadWeatherCoordinates(
@@ -454,13 +438,8 @@ fun WeatherScreen(
 
     val locationPermissionLauncher =
         rememberLauncherForActivityResult(
-            ActivityResultContracts.RequestMultiplePermissions()
-        ) { permissions ->
-
-            val granted =
-                permissions[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
-                        permissions[Manifest.permission.ACCESS_COARSE_LOCATION] == true
-
+            ActivityResultContracts.RequestPermission()
+        ) { granted ->
             if (granted) {
                 fetchWeatherForLocation()
             } else {
@@ -550,24 +529,16 @@ fun WeatherScreen(
             Button(
                 onClick = {
 
-                    val fineGranted =
-                        context.checkSelfPermission(
-                            Manifest.permission.ACCESS_FINE_LOCATION
-                        ) == PackageManager.PERMISSION_GRANTED
-
                     val coarseGranted =
                         context.checkSelfPermission(
                             Manifest.permission.ACCESS_COARSE_LOCATION
                         ) == PackageManager.PERMISSION_GRANTED
 
-                    if (fineGranted || coarseGranted) {
+                    if (coarseGranted) {
                         fetchWeatherForLocation()
                     } else {
                         locationPermissionLauncher.launch(
-                            arrayOf(
-                                Manifest.permission.ACCESS_COARSE_LOCATION,
-                                Manifest.permission.ACCESS_FINE_LOCATION
-                            )
+                            Manifest.permission.ACCESS_COARSE_LOCATION
                         )
                     }
 
@@ -727,9 +698,7 @@ fun WeatherScreen(
                         val weatherItems = occasionItems.filter { item ->
                             weatherMatches(
                                 item = item,
-                                temperature = w.temperature,
-                                weatherCode = w.code,
-                                rain = w.rain
+                                temperature = w.temperature
                             )
                         }
 

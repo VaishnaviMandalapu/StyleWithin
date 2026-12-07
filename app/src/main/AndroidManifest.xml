@@ -7,8 +7,6 @@
 
     <!-- Location access for automatic weather suggestions -->
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
-    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
-
     <!-- Camera access for taking clothing photos -->
     <uses-permission android:name="android.permission.CAMERA" />
 

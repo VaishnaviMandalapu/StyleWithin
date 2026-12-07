@@ -3,8 +3,9 @@ package com.example.stylewithinapp
 import android.os.Bundle
 import android.graphics.Bitmap
 import android.net.Uri
-import android.widget.ImageView
 import androidx.activity.ComponentActivity
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.launch
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -22,14 +23,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 
 import android.Manifest
 import android.content.pm.PackageManager
@@ -37,12 +39,13 @@ import androidx.compose.ui.platform.LocalContext
 import java.io.File
 import java.io.FileOutputStream
 
-import android.content.ContentValues
-import android.os.Environment
-import android.provider.MediaStore
-import androidx.compose.runtime.LaunchedEffect
 
 import android.graphics.BitmapFactory
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import androidx.compose.runtime.produceState
+import com.example.stylewithinapp.ui.theme.StylewithinAppTheme
 
 
 private val Cream = Color(0xFFFAF6F3)
@@ -64,9 +67,24 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
+        // Export bundled demonstration clothing photos once, off the main thread.
+        // A failed/partial import is retried on the next app launch without duplicates.
+        lifecycleScope.launch {
+            SamplePhotoImporter.importIfNeeded(applicationContext)
+        }
+
         setContent {
-            MaterialTheme {
-                StyleWithinApp()
+            StylewithinAppTheme(dynamicColor = false) {
+                var showSplash by rememberSaveable { mutableStateOf(true) }
+                LaunchedEffect(Unit) {
+                    delay(1_000L)
+                    showSplash = false
+                }
+                if (showSplash) {
+                    StyleWithinSplashScreen()
+                } else {
+                    StyleWithinApp()
+                }
             }
         }
     }
@@ -78,12 +96,12 @@ fun StyleWithinApp() {
     // Get the Android context so we can open our local database.
     val context = LocalContext.current
 
-    LaunchedEffect(Unit) {
-        addSamplePhotos(context)
-    }
-
     // Create the database once while the app is running.
     val database = remember { WardrobeDatabase(context) }
+    val localAuthStore = remember { LocalAuthStore(context) }
+    DisposableEffect(database) {
+        onDispose { database.close() }
+    }
 
     var showLogin by rememberSaveable { mutableStateOf(false) }
     var isLoggedIn by rememberSaveable { mutableStateOf(false) }
@@ -92,9 +110,17 @@ fun StyleWithinApp() {
     var showRecommendations by rememberSaveable { mutableStateOf(false) }
     var showWeather by rememberSaveable { mutableStateOf(false) }
 
-    var fullName by rememberSaveable { mutableStateOf("") }
-    var email by rememberSaveable { mutableStateOf("") }
-    var password by rememberSaveable { mutableStateOf("") }
+    // Optional fashion inspiration preference; it never filters or restricts wardrobe items.
+    val preferenceStore = remember {
+        context.getSharedPreferences("stylewithin_preferences", android.content.Context.MODE_PRIVATE)
+    }
+    var fashionPreference by rememberSaveable {
+        mutableStateOf(preferenceStore.getString("fashion_preference", "No preference") ?: "No preference")
+    }
+
+    var fullName by remember { mutableStateOf("") }
+    var email by remember { mutableStateOf("") }
+    var password by remember { mutableStateOf("") }
 
     var submitted by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
@@ -192,6 +218,10 @@ fun StyleWithinApp() {
                 onAddClothing = {
                     showAddClothing = true
                 },
+                onDeleteClothing = { item ->
+                    database.deleteClothing(item.id)
+                    refreshClothing()
+                },
                 onLogout = {
                     isLoggedIn = false
                     selectedCategory = ""
@@ -208,9 +238,15 @@ fun StyleWithinApp() {
             !showAddClothing && !showRecommendations
             ) {
 
-            WardrobeScreen(onOpenRecommendations = {
-                showRecommendations = true
-            },
+            WardrobeScreen(
+                selectedFashionPreference = fashionPreference,
+                onFashionPreferenceChange = { preference ->
+                    fashionPreference = preference
+                    preferenceStore.edit().putString("fashion_preference", preference).apply()
+                },
+                onOpenRecommendations = {
+                    showRecommendations = true
+                },
                 onOpenWeather = { showWeather = true },
                 onCategorySelected = {
                     selectedCategory = it
@@ -281,10 +317,29 @@ fun StyleWithinApp() {
                     (showLogin || fullName.isNotBlank())
                 ) {
                     if (showLogin) {
-                        isLoggedIn = true
+                        val authenticated = localAuthStore.authenticate(
+                            email,
+                            password.toCharArray()
+                        )
+                        if (authenticated) {
+                            isLoggedIn = true
+                            selectedCategory = ""
+                            message = ""
+                        } else {
+                            message = "Email or password is incorrect. Register first if this is your first visit."
+                        }
                     } else {
-                        message =
-                            "Registration details look valid. Please login to continue."
+                        val created = localAuthStore.register(
+                            email,
+                            password.toCharArray()
+                        )
+                        if (created) {
+                            showLogin = true
+                            password = ""
+                            message = "Account created on this device. Please log in."
+                        } else {
+                            message = "An account is already registered on this device."
+                        }
                     }
                 }
             },
@@ -295,6 +350,35 @@ fun StyleWithinApp() {
     }
 }
 
+
+
+@Composable
+fun StyleWithinSplashScreen() {
+    Surface(modifier = Modifier.fillMaxSize(), color = Cream) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center
+        ) {
+            Image(
+                painter = painterResource(id = R.drawable.stylewithin_logo),
+                contentDescription = "StyleWithin logo",
+                modifier = Modifier.size(150.dp),
+                contentScale = ContentScale.Fit
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            Text(
+                "StyleWithin",
+                color = Plum,
+                fontSize = 32.sp,
+                fontWeight = FontWeight.Bold
+            )
+            Text("Your wardrobe. Your style.", color = MutedText)
+        }
+    }
+}
 
 @Composable
 fun AuthenticationScreen(
@@ -340,9 +424,9 @@ fun AuthenticationScreen(
 
             Text(
                 if (showLogin)
-                    "Login to your StyleWithin account."
+                    "Continue to the StyleWithin prototype."
                 else
-                    "Create an account to get started.",
+                    "Explore the StyleWithin prototype.",
                 color = MutedText
             )
 
@@ -509,6 +593,8 @@ fun WelcomeScreen(
 
 @Composable
 fun WardrobeScreen(
+    selectedFashionPreference: String,
+    onFashionPreferenceChange: (String) -> Unit,
     onCategorySelected: (String) -> Unit,
     onLogout: () -> Unit,
     onOpenRecommendations: () -> Unit,
@@ -556,6 +642,43 @@ fun WardrobeScreen(
                 "Your clothes, your style.",
                 color = MutedText
             )
+
+            var preferenceMenuExpanded by remember { mutableStateOf(false) }
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                "Fashion inspiration preference (optional)",
+                color = Plum,
+                fontWeight = FontWeight.SemiBold
+            )
+            Box {
+                OutlinedButton(
+                    onClick = { preferenceMenuExpanded = true },
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(selectedFashionPreference)
+                }
+                DropdownMenu(
+                    expanded = preferenceMenuExpanded,
+                    onDismissRequest = { preferenceMenuExpanded = false }
+                ) {
+                    listOf("Women's fashion", "Men's fashion", "Unisex", "No preference").forEach { option ->
+                        DropdownMenuItem(
+                            text = { Text(option) },
+                            onClick = {
+                                onFashionPreferenceChange(option)
+                                preferenceMenuExpanded = false
+                            }
+                        )
+                    }
+                }
+            }
+            Text(
+                "This only personalises inspiration. Every wardrobe item remains available.",
+                color = MutedText,
+                fontSize = 12.sp
+            )
+
+            Spacer(modifier = Modifier.height(12.dp))
             Button(
                 onClick = onOpenRecommendations,
                 modifier = Modifier.fillMaxWidth(),
@@ -583,10 +706,10 @@ fun WardrobeScreen(
                         val image = when (category) {
                             "Tops" -> R.drawable.white_shirt
                             "Bottoms" -> R.drawable.black_sportswear
-                            "Dresses" -> R.drawable.white_shirt
+                            "Dresses" -> R.drawable.pinkfloral_dress
                             "Shoes" -> R.drawable.black_shoes
-                            "Bags" -> R.drawable.red_jacket
-                            "Jewellery" -> R.drawable.white_shirt
+                            "Bags" -> R.drawable.beige_bags
+                            "Jewellery" -> R.drawable.goldchain_accessories
                             "Outerwear" -> R.drawable.red_jacket
                             else -> R.drawable.white_shirt
                         }
@@ -618,6 +741,7 @@ fun CategoryScreen(
     items: List<ClothingItem>,
     onBack: () -> Unit,
     onAddClothing: () -> Unit,
+    onDeleteClothing: (ClothingItem) -> Unit,
     onLogout: () -> Unit
 ) {
     Surface(
@@ -680,12 +804,13 @@ fun CategoryScreen(
                 )
             } else {
                 items.forEach { item ->
-                    ClothingCard(item)
+                    ClothingCard(item, onDelete = { onDeleteClothing(item) })
                 }
             }
         }
     }
 }
+
 
 @Composable
 fun AddClothingScreen(
@@ -698,24 +823,61 @@ fun AddClothingScreen(
     var itemName by rememberSaveable { mutableStateOf("") }
     var colour by rememberSaveable { mutableStateOf("") }
     var photoPath by rememberSaveable { mutableStateOf<String?>(null) }
-    var selectedStyle by rememberSaveable {
-        mutableStateOf("Casual")
-    }
-
-    var styleMenuExpanded by remember {
-        mutableStateOf(false)
-    }
+    var selectedStyle by rememberSaveable { mutableStateOf("Casual") }
+    var styleMenuExpanded by remember { mutableStateOf(false) }
     var showError by remember { mutableStateOf(false) }
     var selectedMethod by rememberSaveable { mutableStateOf("Manual Entry") }
     var permissionMessage by remember { mutableStateOf("") }
+    var selectedSample by rememberSaveable { mutableStateOf<String?>(null) }
 
-    // Copy an image into the app's private files directory.
+    // Sample images included in the app.
+    val sampleImages = when (category) {
+        "Tops" -> listOf(
+            "white_shirt" to "White Shirt"
+        )
+
+        "Dresses" -> listOf(
+            "saree_dresses" to "Saree Dress",
+            "black_dress" to "Black Dress",
+            "pinkfloral_dress" to "Pink Floral Dress",
+            "blue_dress" to "Blue Dress"
+        )
+
+        "Bags" -> listOf(
+            "babypink_bags" to "Baby Pink Bag",
+            "beige_bags" to "Beige Bag",
+            "purple_bag" to "Purple Bag"
+        )
+
+        "Outerwear" -> listOf(
+            "red_jacket" to "Red Jacket"
+        )
+
+        "Bottoms" -> listOf(
+            "black_sportswear" to "Black Sportswear",
+            "red_sportswear" to "Red Sportswear",
+            "brown_sportswear" to "Brown Sportswear"
+        )
+
+        "Jewellery" -> listOf(
+            "goldring_accessories" to "Gold Ring",
+            "goldchain_accessories" to "Gold Chain"
+        )
+
+        "Shoes" -> listOf(
+            "black_shoes" to "Black Shoes",
+            "blue_shoes" to "Blue Shoes",
+            "grey_shoes" to "Grey Shoes",
+            "white_shoes" to "White Shoes"
+        )
+
+        else -> emptyList()
+    }
+
     fun saveImageToApp(bitmap: Bitmap): String? {
         return try {
             val imageFolder = File(context.filesDir, "wardrobe_photos")
-            if (!imageFolder.exists()) {
-                imageFolder.mkdirs()
-            }
+            if (!imageFolder.exists()) imageFolder.mkdirs()
 
             val imageFile = File(
                 imageFolder,
@@ -733,7 +895,7 @@ fun AddClothingScreen(
         }
     }
 
-    // Gallery selection. No broad storage permission is needed.
+    // Gallery selection.
     val galleryLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.GetContent()
     ) { uri: Uri? ->
@@ -741,9 +903,7 @@ fun AddClothingScreen(
         if (uri != null) {
             try {
                 val imageFolder = File(context.filesDir, "wardrobe_photos")
-                if (!imageFolder.exists()) {
-                    imageFolder.mkdirs()
-                }
+                if (!imageFolder.exists()) imageFolder.mkdirs()
 
                 val imageFile = File(
                     imageFolder,
@@ -758,6 +918,7 @@ fun AddClothingScreen(
 
                 if (imageFile.exists() && imageFile.length() > 0) {
                     photoPath = imageFile.absolutePath
+                    selectedSample = null
                     permissionMessage = ""
                 } else {
                     permissionMessage = "Could not read the selected photo."
@@ -769,20 +930,20 @@ fun AddClothingScreen(
         }
     }
 
-    // The camera preview returns a Bitmap.
+    // Camera selection.
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicturePreview()
     ) { bitmap: Bitmap? ->
 
         if (bitmap != null) {
             photoPath = saveImageToApp(bitmap)
+            selectedSample = null
             permissionMessage = ""
         } else {
             permissionMessage = "No photo was taken."
         }
     }
 
-    // Ask Android for camera permission at runtime.
     val cameraPermissionLauncher =
         rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission()
@@ -807,6 +968,7 @@ fun AddClothingScreen(
                 .padding(24.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.Start
@@ -826,6 +988,7 @@ fun AddClothingScreen(
             Spacer(modifier = Modifier.height(8.dp))
 
             Text("Category: $category", color = MutedText)
+
             Spacer(modifier = Modifier.height(16.dp))
 
             Text(
@@ -879,6 +1042,7 @@ fun AddClothingScreen(
                 onClick = {
                     selectedMethod = "Manual Entry"
                     photoPath = null
+                    selectedSample = null
                     permissionMessage = ""
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -894,6 +1058,7 @@ fun AddClothingScreen(
             Button(
                 onClick = {
                     selectedMethod = "Gallery"
+                    selectedSample = null
                     galleryLauncher.launch("image/*")
                 },
                 modifier = Modifier.fillMaxWidth(),
@@ -909,8 +1074,8 @@ fun AddClothingScreen(
             Button(
                 onClick = {
                     selectedMethod = "Camera"
+                    selectedSample = null
 
-                    // Check whether camera access has already been granted.
                     if (
                         context.checkSelfPermission(
                             Manifest.permission.CAMERA
@@ -933,6 +1098,82 @@ fun AddClothingScreen(
                 Text("Take a Photo")
             }
 
+            // Sample images available inside the app.
+            if (sampleImages.isNotEmpty()) {
+
+                Spacer(modifier = Modifier.height(18.dp))
+
+                Text(
+                    "Or choose a sample image",
+                    color = Plum,
+                    fontWeight = FontWeight.SemiBold
+                )
+
+                sampleImages.forEach { (resourceName, displayName) ->
+
+                    val imageId = remember(resourceName) {
+                        context.resources.getIdentifier(
+                            resourceName,
+                            "drawable",
+                            context.packageName
+                        )
+                    }
+
+                    if (imageId != 0) {
+
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 5.dp)
+                                .clickable {
+                                    selectedSample = resourceName
+                                    selectedMethod = "Sample Image"
+                                    photoPath = "drawable:$resourceName"
+                                    itemName = displayName
+
+                                    colour = when (resourceName) {
+                                        "white_shirt", "white_shoes" -> "White"
+                                        "red_jacket", "red_sportswear" -> "Red"
+                                        "black_shoes", "black_sportswear" -> "Black"
+                                        "blue_shoes" -> "Blue"
+                                        "grey_shoes" -> "Grey"
+                                        else -> "Not specified"
+                                    }
+
+                                    permissionMessage = ""
+                                    showError = false
+                                }
+                                .padding(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+
+                            Image(
+                                painter = painterResource(imageId),
+                                contentDescription = displayName,
+                                modifier = Modifier.size(76.dp),
+                                contentScale = ContentScale.Crop
+                            )
+
+                            Spacer(modifier = Modifier.width(12.dp))
+
+                            Text(
+                                displayName,
+                                modifier = Modifier.weight(1f),
+                                color = Plum
+                            )
+
+                            if (selectedSample == resourceName) {
+                                Text(
+                                    "Selected ✓",
+                                    color = Plum,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
             if (permissionMessage.isNotEmpty()) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(
@@ -942,7 +1183,6 @@ fun AddClothingScreen(
                 )
             }
 
-
             if (photoPath != null) {
                 Spacer(modifier = Modifier.height(16.dp))
                 Text("Photo selected", color = Plum)
@@ -950,8 +1190,11 @@ fun AddClothingScreen(
                 Spacer(modifier = Modifier.height(16.dp))
             }
 
-// Show name and colour fields only for manual entry.
-            if (selectedMethod == "Manual Entry") {
+            // Name and colour fields.
+            if (
+                selectedMethod == "Manual Entry" ||
+                selectedMethod == "Sample Image"
+            ) {
 
                 OutlinedTextField(
                     value = itemName,
@@ -993,20 +1236,27 @@ fun AddClothingScreen(
             Button(
                 onClick = {
                     if (
-                        selectedMethod == "Manual Entry" &&
+                        selectedMethod in listOf(
+                            "Manual Entry",
+                            "Sample Image"
+                        ) &&
                         (itemName.isBlank() || colour.isBlank())
                     ) {
                         showError = true
                     } else {
                         onSave(
                             ClothingItem(
-                                name = itemName.ifBlank { "Gallery Item" },
+                                name = itemName.ifBlank {
+                                    "Gallery Item"
+                                },
                                 category = category,
-                                colour = colour.ifBlank { "Not specified" },
+                                colour = colour.ifBlank {
+                                    "Not specified"
+                                },
                                 photoPath = photoPath,
                                 style = selectedStyle
                             )
-                            )
+                        )
                     }
                 },
                 modifier = Modifier
@@ -1024,7 +1274,10 @@ fun AddClothingScreen(
 
 
 @Composable
-fun ClothingCard(item: ClothingItem) {
+fun ClothingCard(
+    item: ClothingItem,
+    onDelete: (() -> Unit)? = null
+) {
     Surface(
         modifier = Modifier
             .fillMaxWidth()
@@ -1053,30 +1306,94 @@ fun ClothingCard(item: ClothingItem) {
                 "Colour: ${item.colour}",
                 color = MutedText
             )
+            if (onDelete != null) {
+                TextButton(onClick = onDelete) {
+                    Text("Remove from wardrobe", color = Color(0xFF9B2424))
+                }
+            }
         }
     }
 }
 
+
 @Composable
 fun ClothingPhoto(photoPath: String?) {
-    AndroidView(
-        factory = { context ->
-            ImageView(context).apply {
-                scaleType = ImageView.ScaleType.CENTER_CROP
+    val context = LocalContext.current
+
+    if (photoPath.isNullOrBlank()) return
+
+    // Display images bundled inside the app.
+    if (photoPath.startsWith("drawable:")) {
+
+        val resourceName = photoPath.substringAfter("drawable:")
+
+        val imageId = remember(resourceName) {
+            context.resources.getIdentifier(
+                resourceName,
+                "drawable",
+                context.packageName
+            )
+        }
+
+        if (imageId != 0) {
+            Image(
+                painter = painterResource(imageId),
+                contentDescription = "Clothing photo",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(190.dp),
+                contentScale = ContentScale.Crop
+            )
+        } else {
+            Text(
+                "Sample image could not be found.",
+                color = MutedText
+            )
+        }
+
+        return
+    }
+
+    // Display photos saved from the gallery or camera.
+    val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = photoPath
+    ) {
+        value = withContext(Dispatchers.IO) {
+            photoPath.let { path ->
+                if (File(path).exists()) {
+                    BitmapFactory.decodeFile(path)?.asImageBitmap()
+                } else {
+                    null
+                }
             }
-        },
-        update = { imageView ->
-            if (photoPath != null) {
-                imageView.setImageURI(Uri.fromFile(File(photoPath)))
-            } else {
-                imageView.setImageDrawable(null)
+        }
+    }
+
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap!!,
+            contentDescription = "Clothing photo",
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(190.dp),
+            contentScale = ContentScale.Crop
+        )
+    } else {
+        Surface(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(120.dp),
+            color = Color(0xFFF0E9ED),
+            shape = RoundedCornerShape(12.dp)
+        ) {
+            Box(contentAlignment = Alignment.Center) {
+                Text("No photo available", color = MutedText)
             }
-        },
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(190.dp)
-    )
+        }
+    }
 }
+
 
 @Composable
 fun ErrorText(message: String) {
@@ -1131,71 +1448,6 @@ fun SampleClothingImages(category: String) {
         }
     }
 }
-
-fun addSamplePhotos(context: android.content.Context) {
-
-    val photos = listOf(
-        R.drawable.white_shirt to "white_shirt.jpg",
-        R.drawable.red_jacket to "red_jacket.jpg",
-        R.drawable.black_sportswear to "black_sportswear.jpg",
-        R.drawable.black_shoes to "black_shoes.jpg",
-        R.drawable.blue_shoes to "blue_shoes.jpg",
-        R.drawable.grey_shoes to "grey_shoes.jpg",
-        R.drawable.white_shoes to "white_shoes.jpg",
-        R.drawable.red_sportswear to "red_sportswear.jpg"
-    )
-
-    val prefs = context.getSharedPreferences("StyleWithin", 0)
-
-    // New key ensures the corrected export runs again.
-    if (prefs.getBoolean("photosAdded_v2", false)) return
-
-    var success = true
-
-    photos.forEach { (resourceId, fileName) ->
-        var imageUri: Uri? = null
-
-        try {
-            val bitmap = BitmapFactory.decodeResource(
-                context.resources,
-                resourceId
-            ) ?: throw Exception("Image could not be decoded")
-
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/jpeg")
-                put(
-                    MediaStore.Images.Media.RELATIVE_PATH,
-                    Environment.DIRECTORY_PICTURES + "/StyleWithin"
-                )
-            }
-
-            imageUri = context.contentResolver.insert(
-                MediaStore.Images.Media.EXTERNAL_CONTENT_URI,
-                values
-            ) ?: throw Exception("Could not create image")
-
-            context.contentResolver.openOutputStream(imageUri!!)?.use { output ->
-                bitmap.compress(Bitmap.CompressFormat.JPEG, 95, output)
-            } ?: throw Exception("Could not save image")
-
-            bitmap.recycle()
-
-        } catch (e: Exception) {
-            imageUri?.let {
-                context.contentResolver.delete(it, null, null)
-            }
-            success = false
-        }
-    }
-
-    if (success) {
-        prefs.edit()
-            .putBoolean("photosAdded_v2", true)
-            .apply()
-    }
-}
-
 
 
 @Composable
@@ -1534,3 +1786,27 @@ fun OutfitRecommendationScreen(
 }
 
 
+
+
+@Preview(showBackground = true, name = "StyleWithin splash")
+@Composable
+private fun StyleWithinSplashPreview() {
+    StylewithinAppTheme(dynamicColor = false) {
+        StyleWithinSplashScreen()
+    }
+}
+
+@Preview(showBackground = true, name = "Clothing card")
+@Composable
+private fun ClothingCardPreview() {
+    StylewithinAppTheme(dynamicColor = false) {
+        ClothingCard(
+            item = ClothingItem(
+                name = "White shirt",
+                category = "Tops",
+                colour = "White",
+                style = "Casual"
+            )
+        )
+    }
+}
