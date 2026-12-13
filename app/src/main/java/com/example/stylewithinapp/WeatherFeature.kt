@@ -30,8 +30,12 @@ import org.json.JSONObject
 import java.net.URL
 import java.net.HttpURLConnection
 import java.net.URLEncoder
+import java.io.IOException
+import java.text.DateFormat
+import java.util.Date
 import kotlin.coroutines.resume
 
+// Sprint 4: every weather request goes through here so we only ever use secure HTTPS.
 private fun readJsonFromHttps(url: String): JSONObject {
     require(url.startsWith("https://", ignoreCase = true)) {
         "Only secure HTTPS weather requests are allowed."
@@ -55,6 +59,7 @@ private fun readJsonFromHttps(url: String): JSONObject {
     }
 }
 
+// One weather reading from the Open-Meteo service.
 private data class WeatherInfo(
     val city: String,
     val temperature: Double,
@@ -62,6 +67,7 @@ private data class WeatherInfo(
     val rain: Double
 )
 
+// Turn a city name into coordinates (geocoding), then ask for the weather there.
 private suspend fun loadWeather(city: String): WeatherInfo =
     withContext(Dispatchers.IO) {
 
@@ -87,6 +93,7 @@ private suspend fun loadWeather(city: String): WeatherInfo =
         )
     }
 
+// Ask Open-Meteo for the current weather at these coordinates (no API key needed).
 private suspend fun loadWeatherCoordinates(
     latitude: Double,
     longitude: Double,
@@ -111,6 +118,33 @@ private suspend fun loadWeatherCoordinates(
     )
 }
 
+// Sprint 4/5: small offline cache. We keep only the last weather reading
+// (city, temperature, weather code, rain and the time) in private preferences.
+// We never save the user's latitude or longitude.
+private const val WEATHER_CACHE = "stylewithin_weather_cache"
+
+private fun saveWeatherCache(context: Context, info: WeatherInfo) {
+    context.getSharedPreferences(WEATHER_CACHE, Context.MODE_PRIVATE)
+        .edit()
+        .putString("city", info.city)
+        .putString("temperature", info.temperature.toString())
+        .putInt("code", info.code)
+        .putString("rain", info.rain.toString())
+        .putLong("savedAt", System.currentTimeMillis())
+        .apply()
+}
+
+// Gives back the saved weather and the time it was saved, or null if there is none yet.
+private fun loadSavedWeather(context: Context): Pair<WeatherInfo, Long>? {
+    val prefs = context.getSharedPreferences(WEATHER_CACHE, Context.MODE_PRIVATE)
+    val city = prefs.getString("city", null) ?: return null
+    val temperature = prefs.getString("temperature", null)?.toDoubleOrNull() ?: return null
+    val rain = prefs.getString("rain", null)?.toDoubleOrNull() ?: 0.0
+    val savedAt = prefs.getLong("savedAt", 0L)
+    return WeatherInfo(city, temperature, prefs.getInt("code", 0), rain) to savedAt
+}
+
+// Turn the Open-Meteo weather code into words the user can read.
 private fun weatherDescription(code: Int): String =
     when (code) {
         0 -> "Clear sky"
@@ -125,12 +159,15 @@ private fun weatherDescription(code: Int): String =
         else -> "Changeable weather"
     }
 
+// Check if the user has already allowed (approximate) location.
 private fun getLocationPermission(context: Context): Boolean {
     return context.checkSelfPermission(
         Manifest.permission.ACCESS_COARSE_LOCATION
     ) == PackageManager.PERMISSION_GRANTED
 }
 
+// Sprint 4: get ONE approximate location (not continuous tracking) to save battery.
+// It gives up after 20 seconds and the listener is always removed afterwards.
 private suspend fun getCurrentLocation(context: Context): Location =
     withTimeout(20_000L) {
 
@@ -169,6 +206,11 @@ private suspend fun getCurrentLocation(context: Context): Location =
             val listener = object : LocationListener {
 
                 override fun onLocationChanged(location: Location) {
+                    // Stop listening straight away so the phone isn't kept busy.
+                    try {
+                        locationManager.removeUpdates(this)
+                    } catch (_: Exception) {
+                    }
                     if (continuation.isActive) {
                         continuation.resume(location)
                     }
@@ -347,6 +389,8 @@ private fun weatherMatches(
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
+// Sprint 4: weather screen. Uses the user's location if they allow it,
+// otherwise they can type a city. Suggestions use the weather and the occasion.
 @Composable
 fun WeatherScreen(
     items: List<ClothingItem>,
@@ -363,6 +407,8 @@ fun WeatherScreen(
     var weather by remember { mutableStateOf<WeatherInfo?>(null) }
     var error by remember { mutableStateOf("") }
     var loading by remember { mutableStateOf(false) }
+    // Shown when we have to use the saved weather because there is no internet.
+    var offlineNotice by remember { mutableStateOf("") }
 
     var selectedOccasion by rememberSaveable {
         mutableStateOf("Casual Day")
@@ -387,6 +433,18 @@ fun WeatherScreen(
         "Casual Day"
     )
 
+    // Use the last saved weather when the phone is offline.
+    // Returns true if there was something saved to show.
+    fun showSavedWeather(): Boolean {
+        val saved = loadSavedWeather(context) ?: return false
+        weather = saved.first
+        val time = DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT)
+            .format(Date(saved.second))
+        offlineNotice = "No internet - showing your last saved weather (saved $time)."
+        return true
+    }
+
+    // Weather for a city the user typed in.
     fun fetchWeatherForCity() {
         if (city.isBlank()) {
             error = "Please enter a city."
@@ -395,11 +453,19 @@ fun WeatherScreen(
 
         loading = true
         error = ""
+        offlineNotice = ""
         weather = null
 
         scope.launch {
             try {
-                weather = loadWeather(city.trim())
+                val result = loadWeather(city.trim())
+                weather = result
+                saveWeatherCache(context, result)
+            } catch (e: IOException) {
+                // No connection (or the server couldn't be reached).
+                if (!showSavedWeather()) {
+                    error = "No internet connection and no saved weather yet."
+                }
             } catch (e: Exception) {
                 error = e.message
                     ?: "Unable to load weather. Check your internet connection."
@@ -409,9 +475,11 @@ fun WeatherScreen(
         }
     }
 
+    // Weather for where the user is right now (needs the location permission).
     fun fetchWeatherForLocation() {
         loading = true
         error = ""
+        offlineNotice = ""
         weather = null
 
         scope.launch {
@@ -421,12 +489,18 @@ fun WeatherScreen(
                 val cityName = "Current Location"
                 city = cityName
 
-                weather = loadWeatherCoordinates(
+                val result = loadWeatherCoordinates(
                     latitude = location.latitude,
                     longitude = location.longitude,
                     cityName = cityName
                 )
+                weather = result
+                saveWeatherCache(context, result)
 
+            } catch (e: IOException) {
+                if (!showSavedWeather()) {
+                    error = "No internet connection and no saved weather yet."
+                }
             } catch (e: Exception) {
                 error = e.message
                     ?: "Unable to get your location. Enter a city manually."
@@ -436,6 +510,8 @@ fun WeatherScreen(
         }
     }
 
+    // Sprint 4: ask for location only when the user taps the button.
+    // If they say no, we tell them to type a city instead.
     val locationPermissionLauncher =
         rememberLauncherForActivityResult(
             ActivityResultContracts.RequestPermission()
@@ -597,6 +673,21 @@ fun WeatherScreen(
                         error,
                         modifier = Modifier.padding(14.dp),
                         color = Color(0xFF9B2424)
+                    )
+                }
+            }
+
+            if (offlineNotice.isNotBlank()) {
+                Card(
+                    colors = CardDefaults.cardColors(
+                        containerColor = Color(0xFFFFF4D6)
+                    ),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text(
+                        offlineNotice,
+                        modifier = Modifier.padding(14.dp),
+                        color = Color(0xFF6B4E00)
                     )
                 }
             }

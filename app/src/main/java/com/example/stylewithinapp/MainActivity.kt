@@ -9,6 +9,7 @@ import kotlinx.coroutines.launch
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
@@ -46,6 +47,12 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import androidx.compose.runtime.produceState
 import com.example.stylewithinapp.ui.theme.StylewithinAppTheme
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthInvalidUserException
+import com.google.firebase.auth.FirebaseAuthUserCollisionException
+import com.google.firebase.auth.UserProfileChangeRequest
 
 
 private val Cream = Color(0xFFFAF6F3)
@@ -62,6 +69,7 @@ data class ClothingItem(
     val style: String = "Casual"
 )
 
+// The whole app lives in one activity. Screens are Jetpack Compose functions below.
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -75,6 +83,7 @@ class MainActivity : ComponentActivity() {
 
         setContent {
             StylewithinAppTheme(dynamicColor = false) {
+                // Sprint 1: show the splash screen for 1 second, then start the app.
                 var showSplash by rememberSaveable { mutableStateOf(true) }
                 LaunchedEffect(Unit) {
                     delay(1_000L)
@@ -90,6 +99,8 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+// Main app logic. We move between screens with simple true/false flags
+// and pass the wardrobe items to each screen as parameters.
 @Composable
 fun StyleWithinApp() {
 
@@ -98,13 +109,15 @@ fun StyleWithinApp() {
 
     // Create the database once while the app is running.
     val database = remember { WardrobeDatabase(context) }
-    val localAuthStore = remember { LocalAuthStore(context) }
     DisposableEffect(database) {
         onDispose { database.close() }
     }
 
     var showLogin by rememberSaveable { mutableStateOf(false) }
-    var isLoggedIn by rememberSaveable { mutableStateOf(false) }
+    // Sprint 1/5: Firebase remembers the signed-in user, so we start logged in if there is one.
+    var isLoggedIn by rememberSaveable {
+        mutableStateOf(FirebaseAuth.getInstance().currentUser != null)
+    }
     var selectedCategory by rememberSaveable { mutableStateOf("") }
     var showAddClothing by rememberSaveable { mutableStateOf(false) }
     var showRecommendations by rememberSaveable { mutableStateOf(false) }
@@ -123,6 +136,8 @@ fun StyleWithinApp() {
     var password by remember { mutableStateOf("") }
 
     var submitted by remember { mutableStateOf(false) }
+    // True while we wait for Firebase, so the button can't be pressed twice.
+    var authBusy by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf("") }
 
     // Load saved clothing from SQLite when the screen starts.
@@ -155,10 +170,12 @@ fun StyleWithinApp() {
         }
     }
 
+    // Sprint 1: check the email looks like name@site.com
     val validEmail = email.matches(
         Regex("^[A-Za-z0-9+_.-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$")
     )
 
+    // Sprint 1: password needs 8+ characters with upper case, lower case, a number and a special character
     val validPassword =
         password.length >= 8 &&
                 password.any { it.isUpperCase() } &&
@@ -223,6 +240,8 @@ fun StyleWithinApp() {
                     refreshClothing()
                 },
                 onLogout = {
+                    // Logout: clear what was typed and go back to the login screen.
+                    FirebaseAuth.getInstance().signOut()
                     isLoggedIn = false
                     selectedCategory = ""
                     showAddClothing = false
@@ -252,6 +271,8 @@ fun StyleWithinApp() {
                     selectedCategory = it
                 },
                 onLogout = {
+                    // Logout: clear what was typed and go back to the login screen.
+                    FirebaseAuth.getInstance().signOut()
                     isLoggedIn = false
                     selectedCategory = ""
                     showLogin = true
@@ -267,6 +288,8 @@ fun StyleWithinApp() {
             WelcomeScreen(
                 onOpenWardrobe = {},
                 onLogout = {
+                    // Logout: clear what was typed and go back to the login screen.
+                    FirebaseAuth.getInstance().signOut()
                     isLoggedIn = false
                     showLogin = true
                     fullName = ""
@@ -311,35 +334,62 @@ fun StyleWithinApp() {
                 submitted = true
                 message = ""
 
+                // Only continue if the form passed the checks above
+                // and we are not already waiting for Firebase.
                 if (
                     validEmail &&
                     validPassword &&
-                    (showLogin || fullName.isNotBlank())
+                    (showLogin || fullName.isNotBlank()) &&
+                    !authBusy
                 ) {
+                    val auth = FirebaseAuth.getInstance()
+                    authBusy = true
+                    message = "Please wait..."
+
                     if (showLogin) {
-                        val authenticated = localAuthStore.authenticate(
-                            email,
-                            password.toCharArray()
-                        )
-                        if (authenticated) {
-                            isLoggedIn = true
-                            selectedCategory = ""
-                            message = ""
-                        } else {
-                            message = "Email or password is incorrect. Register first if this is your first visit."
-                        }
+                        // Login: Firebase checks the email and password over HTTPS.
+                        auth.signInWithEmailAndPassword(email.trim(), password)
+                            .addOnCompleteListener { task ->
+                                authBusy = false
+                                if (task.isSuccessful) {
+                                    isLoggedIn = true
+                                    selectedCategory = ""
+                                    message = ""
+                                    password = ""
+                                } else {
+                                    message = authErrorMessage(task.exception)
+                                }
+                            }
                     } else {
-                        val created = localAuthStore.register(
-                            email,
-                            password.toCharArray()
-                        )
-                        if (created) {
-                            showLogin = true
-                            password = ""
-                            message = "Account created on this device. Please log in."
-                        } else {
-                            message = "An account is already registered on this device."
-                        }
+                        // Register: Firebase stores the account. The app never saves the password.
+                        auth.createUserWithEmailAndPassword(email.trim(), password)
+                            .addOnCompleteListener { task ->
+                                if (task.isSuccessful) {
+                                    // Finish: sign out so the user logs in on the next screen.
+                                    fun finishRegistration() {
+                                        auth.signOut()
+                                        authBusy = false
+                                        showLogin = true
+                                        password = ""
+                                        message = "Account created. Please log in."
+                                    }
+
+                                    // Save the full name on the account first.
+                                    val user = auth.currentUser
+                                    if (user != null) {
+                                        val profile = UserProfileChangeRequest.Builder()
+                                            .setDisplayName(fullName.trim())
+                                            .build()
+                                        user.updateProfile(profile)
+                                            .addOnCompleteListener { finishRegistration() }
+                                    } else {
+                                        finishRegistration()
+                                    }
+                                } else {
+                                    authBusy = false
+                                    message = authErrorMessage(task.exception)
+                                }
+                            }
                     }
                 }
             },
@@ -351,6 +401,19 @@ fun StyleWithinApp() {
 }
 
 
+
+// Turn a Firebase error into a short message the user can understand.
+private fun authErrorMessage(error: Exception?): String = when (error) {
+    is FirebaseNetworkException ->
+        "No internet connection. Please check it and try again."
+    is FirebaseAuthInvalidUserException,
+    is FirebaseAuthInvalidCredentialsException ->
+        "Email or password is incorrect. Register first if this is your first visit."
+    is FirebaseAuthUserCollisionException ->
+        "An account with this email already exists. Please log in."
+    else ->
+        "Something went wrong. Please try again."
+}
 
 @Composable
 fun StyleWithinSplashScreen() {
@@ -380,6 +443,7 @@ fun StyleWithinSplashScreen() {
     }
 }
 
+// Sprint 1: register / login form. The password box is masked and errors show under each field.
 @Composable
 fun AuthenticationScreen(
     showLogin: Boolean,
@@ -518,6 +582,7 @@ fun AuthenticationScreen(
     }
 }
 
+// Sprint 1: welcome screen with the logo, tagline and a logout button.
 @Composable
 fun WelcomeScreen(
     onOpenWardrobe: () -> Unit,
@@ -591,6 +656,7 @@ fun WelcomeScreen(
     }
 }
 
+// Sprint 2: wardrobe home. Shows the categories and links to outfits and weather.
 @Composable
 fun WardrobeScreen(
     selectedFashionPreference: String,
@@ -735,6 +801,7 @@ fun WardrobeScreen(
     }
 }
 
+// Sprint 2: shows the saved items in one category, with add and delete.
 @Composable
 fun CategoryScreen(
     category: String,
@@ -812,6 +879,7 @@ fun CategoryScreen(
 }
 
 
+// Sprint 2: add a clothing item by hand, from the gallery or with the camera.
 @Composable
 fun AddClothingScreen(
     category: String,
@@ -874,6 +942,7 @@ fun AddClothingScreen(
         else -> emptyList()
     }
 
+    // Save a camera photo into the app's private folder so other apps can't see it.
     fun saveImageToApp(bitmap: Bitmap): String? {
         return try {
             val imageFolder = File(context.filesDir, "wardrobe_photos")
@@ -895,9 +964,10 @@ fun AddClothingScreen(
         }
     }
 
-    // Gallery selection.
+    // Sprint 2: Android Photo Picker, so we don't need any storage permission.
+    // The user only shares the one photo they pick.
     val galleryLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetContent()
+        contract = ActivityResultContracts.PickVisualMedia()
     ) { uri: Uri? ->
 
         if (uri != null) {
@@ -930,7 +1000,7 @@ fun AddClothingScreen(
         }
     }
 
-    // Camera selection.
+    // Camera selection (Sprint 2). Takes a small preview photo and saves it privately.
     val cameraLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicturePreview()
     ) { bitmap: Bitmap? ->
@@ -944,6 +1014,8 @@ fun AddClothingScreen(
         }
     }
 
+    // Sprint 2: only ask for camera permission when the user taps "Take a Photo".
+    // If they say no, they can still use the gallery or type the item in.
     val cameraPermissionLauncher =
         rememberLauncherForActivityResult(
             contract = ActivityResultContracts.RequestPermission()
@@ -1059,7 +1131,9 @@ fun AddClothingScreen(
                 onClick = {
                     selectedMethod = "Gallery"
                     selectedSample = null
-                    galleryLauncher.launch("image/*")
+                    galleryLauncher.launch(
+                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                    )
                 },
                 modifier = Modifier.fillMaxWidth(),
                 colors = ButtonDefaults.buttonColors(
@@ -1273,6 +1347,7 @@ fun AddClothingScreen(
 }
 
 
+// One clothing item shown as a card.
 @Composable
 fun ClothingCard(
     item: ClothingItem,
@@ -1316,6 +1391,7 @@ fun ClothingCard(
 }
 
 
+// Loads a saved photo from the app's private folder without freezing the screen.
 @Composable
 fun ClothingPhoto(photoPath: String?) {
     val context = LocalContext.current
@@ -1395,6 +1471,7 @@ fun ClothingPhoto(photoPath: String?) {
 }
 
 
+// Small red text used for form errors.
 @Composable
 fun ErrorText(message: String) {
     Text(
@@ -1407,6 +1484,7 @@ fun ErrorText(message: String) {
     )
 }
 
+// The built-in sample photos the user can pick from.
 @Composable
 fun SampleClothingImages(category: String) {
 
@@ -1450,6 +1528,7 @@ fun SampleClothingImages(category: String) {
 }
 
 
+// Sprint 3: pick a style and occasion, then get colour-matched outfit ideas.
 @Composable
 fun OutfitRecommendationScreen(
     items: List<ClothingItem>,

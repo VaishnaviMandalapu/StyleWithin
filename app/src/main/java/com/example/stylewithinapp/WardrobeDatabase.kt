@@ -5,7 +5,8 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 
-// This class creates and manages the local wardrobe database.
+// Sprint 2: this class creates and manages the local wardrobe database (SQLite).
+// Everything stays on the phone.
 class WardrobeDatabase(context: Context) :
     SQLiteOpenHelper(context, "stylewithin.db", null, 3) {
 
@@ -30,6 +31,9 @@ class WardrobeDatabase(context: Context) :
         oldVersion: Int,
         newVersion: Int
     ) {
+        // Sprint 2: version 2 added the style column. Old items keep their data
+        // and get the default style "Casual". Version 3 did not change the table,
+        // so there is nothing extra to do for it. We never delete the user's wardrobe here.
         if (oldVersion < 2) {
             db.execSQL(
                 "ALTER TABLE clothing ADD COLUMN style TEXT NOT NULL DEFAULT 'Casual'"
