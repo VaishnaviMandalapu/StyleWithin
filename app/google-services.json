@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "1022011349737",
+    "project_id": "stylewithin-c0b84",
+    "storage_bucket": "stylewithin-c0b84.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:1022011349737:android:d0686282eead0d5dc2ae78",
+        "android_client_info": {
+          "package_name": "com.example.stylewithinapp"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyDR2ZG1jf9bcCS6_2GORDdb8JEv_hZ54dw"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
